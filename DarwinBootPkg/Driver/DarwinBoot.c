@@ -559,7 +559,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
 
 STATIC
 EFI_STATUS
-AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
+AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, BOOLEAN High, EFI_PHYSICAL_ADDRESS *Address)
 {
   EFI_MEMORY_DESCRIPTOR *Map;
   EFI_MEMORY_DESCRIPTOR *Descriptor;
@@ -574,12 +574,14 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
   UINT64                BestStart;
   UINT64                BestBytes;
   UINT64                RunBytes;
+  UINT64                Highest;
 
   *Address = 0;
   Map = NULL;
   Capacity = 0;
   BestStart = 0;
   BestBytes = 0;
+  Highest = 0;
   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
   Status = EFI_OUT_OF_RESOURCES;
@@ -590,10 +592,20 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
     RunBytes = End - Descriptor->PhysicalStart;
     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+    if (High) {
+      Candidate = DarwinHighWindowStart (Descriptor->PhysicalStart, End, WindowSize, BLOCK_SIZE, Kernel->Base & (BLOCK_SIZE - 1));
+      if (Candidate > Highest) { Highest = Candidate; }
+      continue;
+    }
     Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+  }
+  if (High && (Highest != 0)) {
+    Candidate = Highest;
+    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+    if (!EFI_ERROR (Status)) { *Address = Candidate; }
   }
   if (EFI_ERROR (Status)) {
     CHAR16 Line[96];
@@ -611,6 +623,22 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
   }
   FreePool (Map);
   return Status;
+}
+
+STATIC
+BOOLEAN
+UseHighWindow (CONST CHAR8 *CommandLine)
+{
+  STATIC CONST CHAR8 Flag[] = "memory-window-high=1";
+  CONST CHAR8        *Match;
+
+  for (Match = AsciiStrStr (CommandLine, Flag); Match != NULL; Match = AsciiStrStr (Match + 1, Flag)) {
+    if (((Match == CommandLine) || (Match[-1] == ' ') || (Match[-1] == '\t')) &&
+        ((Match[sizeof (Flag) - 1] == '\0') || (Match[sizeof (Flag) - 1] == ' ') || (Match[sizeof (Flag) - 1] == '\t'))) {
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 // The window of a kernel that accepts excluded ranges (MemoryWindow.h): the start with the most usable memory
@@ -1055,7 +1083,7 @@ Boot (
   if (EFI_ERROR (Status)) { goto Fail; }
   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
   if (ExcludedOffset == MAX_UINTN) {
-    Status = AllocateWindow (&Kernel, WindowSize, &Address);
+    Status = AllocateWindow (&Kernel, WindowSize, UseHighWindow (CommandLine), &Address);
     Allocated = WindowSize;
   } else {
     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
