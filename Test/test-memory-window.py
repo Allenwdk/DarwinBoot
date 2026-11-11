@@ -86,6 +86,9 @@ typedef struct { UINT32 Type; UINT64 PhysicalStart; UINT64 VirtualStart; UINT64 
 static UINT64 ReadUnaligned64(const UINT64 *p) { UINT64 v; memcpy(&v, p, 8); return v; }
 static void WriteUnaligned64(UINT64 *p, UINT64 v) { memcpy(p, &v, 8); }
 #include "MemoryWindow.h"
+UINT64 high_window(UINT64 start, UINT64 end, UINT64 size, UINT64 offset) {
+  return DarwinHighWindowStart(start, end, size, 0x200000, offset);
+}
 UINT64 start(const void *map, size_t size, size_t stride, UINT64 offset, UINT64 head, UINT64 window,
              UINT64 skip_usable, UINT64 skip_address, UINT64 *usable) {
   return DarwinWindowStart(map, size, stride, 0x200000, offset, head, window, skip_usable, skip_address, usable);
@@ -115,6 +118,13 @@ size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64
     lib.run_end.argtypes = [ctypes.c_char_p, size_t, size_t, ctypes.c_int, u64, u64]
     lib.reserve.restype = u64
     lib.reserve.argtypes = [u64]
+    lib.high_window.restype = u64
+    lib.high_window.argtypes = [u64, u64, u64, u64]
+    # The 6 GiB window fits in Uke's 9 GiB run, but needs the kernel's offset.
+    high = lib.high_window(0x8C0000000, 0xB00000000, 6 * GIB, 0x4000)
+    assert high == 0x97FE04000
+    assert lib.high_window(0x980000000, 0xB00000000, 6 * GIB, 0x4000) == 0
+    assert lib.high_window(0x980000000, 0xB00000000, 6 * GIB, 0) == 0x980000000
 
     def start(descriptors, offset, head, size, skip=(MAX, 0)):
         """(address, usable bytes); skip is the (usable bytes, address) of the start to rank after."""
