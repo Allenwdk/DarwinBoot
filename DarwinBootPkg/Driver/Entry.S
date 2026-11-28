@@ -28,18 +28,32 @@ ASM_FUNC(DarwinFlush)
 // PA (0 for none), x5=its size in bytes. EL1 only.
 ASM_FUNC(DarwinEnter)
   msr daifset, #15
-  // Paint the top 1/16 of the framebuffer green (BGRA 0xFF00FF00)
+  // Paint a 24x24 green square (BGRA 0xFF00FF00) in the bottom-right corner
+  // (slot 0 of 3: x=width-120, y=height-48; 12px gap, 24px edge margin)
   // before cache maintenance, MMU shutdown and the branch to the kernel.
   cbz x4, 2f
-  lsr x9, x5, #4
-  bic x9, x9, #7
-  mov w10, #0xFF00
-  movk w10, #0xFF00, lsl #16
-  mov x11, x4
+  ldr x9, [x0, #0x38]
+  cbz x9, 2f
+  ldr x10, [x0, #0x40]
+  ldr x11, [x0, #0x48]
+  subs x10, x10, #120
+  b.lo 2f
+  subs x11, x11, #48
+  b.lo 2f
+  madd x11, x11, x9, x4
+  add x11, x11, x10, lsl #2
+  mov w12, #0xFF00
+  movk w12, #0xFF00, lsl #16
+  mov x10, #24
 3:
-  stp w10, w10, [x11], #8
-  subs x9, x9, #8
-  b.hi 3b
+  mov x13, #96
+4:
+  subs x13, x13, #4
+  str w12, [x11, x13]
+  b.ne 4b
+  add x11, x11, x9
+  subs x10, x10, #1
+  b.ne 3b
   dsb sy
 2:
   add x5, x2, x3
