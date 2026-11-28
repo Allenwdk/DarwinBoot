@@ -14,7 +14,7 @@ RESERVED, LOADER_CODE, LOADER_DATA, BS_CODE, BS_DATA, RT_CODE, RT_DATA, FREE = r
 ACPI_RECLAIM, ACPI_NVS, MMIO = 9, 10, 11
 USABLE = {FREE, LOADER_CODE, LOADER_DATA}
 RELEASABLE = USABLE | {BS_DATA, RESERVED}
-LOCATED, VERIFIED, INSIDE, USABLE_BIT = 1, 2, 4, 8
+LOCATED, VERIFIED, INSIDE, USABLE_BIT, OUTSIDE_USABLE = 1, 2, 4, 8, 16
 NONE = 0xFFFFFFFF
 STRIDE = 48
 MIB = 1 << 20
@@ -156,6 +156,29 @@ size_t exclusions(const void *map, size_t size, size_t stride, UINT64 base, UINT
 UINT64 run_end(const void *map, size_t size, size_t stride, int free_only, UINT64 address, UINT64 limit) {
   return DarwinRunEnd(map, size, stride, free_only, address, limit);
 }
+size_t describe_and_release_outside(void *map, size_t size, size_t capacity, size_t stride, UINT64 base, UINT64 window,
+                                    int release_inside, int release_outside, const UINT64 *inputs, UINT8 *out, int *released_out) {
+  DARWIN_LOADER_INPUT records[DARWIN_INPUT_COUNT];
+  memset(records, 0xa5, sizeof(records));
+  for (int i = 0; i < DARWIN_INPUT_COUNT; i++) {
+    records[i].Base = inputs[3 * i]; records[i].Size = inputs[3 * i + 1]; records[i].State = (UINT32)inputs[3 * i + 2];
+  }
+  DarwinDescribeInputs(map, &size, capacity, stride, base, window, release_inside, records);
+  int rel = 0;
+  if (release_outside) {
+    rel = DarwinReleaseOutsidePayload(map, &size, capacity, stride, base, window, records) ? 1 : 0;
+  }
+  if (released_out) *released_out = rel;
+  DarwinWriteInputs(out, records);
+  return size;
+}
+size_t outside_ranges(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window, UINT8 *table,
+                      size_t capacity, UINT64 *bytes) {
+  return DarwinOutsideRanges(map, size, stride, base, window, 0x10000, 0x100000, table, capacity, bytes);
+}
+int boot_arg_disabled(const CHAR8 *cmdline, const CHAR8 *token) {
+  return DarwinBootArgDisabled(cmdline, token) ? 1 : 0;
+}
 size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
 ''')
     library = work / 'inputs.dylib'
@@ -175,6 +198,15 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     lib.exclusions.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
     lib.run_end.restype = u64
     lib.run_end.argtypes = [ctypes.c_char_p, size_t, size_t, ctypes.c_int, u64, u64]
+    lib.describe_and_release_outside.restype = size_t
+    lib.describe_and_release_outside.argtypes = [
+        ctypes.c_char_p, size_t, size_t, size_t, u64, u64, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(u64), ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.outside_ranges.restype = size_t
+    lib.outside_ranges.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
+    lib.boot_arg_disabled.restype = ctypes.c_int
+    lib.boot_arg_disabled.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
     lib.record_size.restype = size_t
     assert lib.record_size() == 32
 
@@ -432,5 +464,74 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
                 released += kind not in USABLE
         assert table_of(copy, base, window) == reference_exclusions(usable, base, window), round_
     assert released > 100, released
+    # --- M6.0 R2 tests: DarwinReleaseOutsidePayload + DarwinBootArgDisabled + DarwinOutsideRanges merge ---
+    def run_outside(blob, b, w, cap=16):
+        tbl = ctypes.create_string_buffer(16 * cap)
+        tot = u64(0)
+        n = lib.outside_ranges(blob, len(blob), STRIDE, b, w, tbl, cap, ctypes.byref(tot))
+        pairs = [struct.unpack_from('<QQ', tbl.raw, 16 * i) for i in range(n)]
+        assert tot.value == sum(sz for _, sz in pairs)
+        return pairs
+
+    def describe_out(descs, b, w, rel_in, rel_out, inps, extra_slots=4):
+        blob = pack(descs)
+        cap = len(blob) + extra_slots * STRIDE
+        buf = ctypes.create_string_buffer(blob, cap)
+        arr = (u64 * 6)(*[v for item in inps for v in item])
+        out = ctypes.create_string_buffer(64)
+        rel_flag = ctypes.c_int(0)
+        new_sz = lib.describe_and_release_outside(buf, len(blob), cap, STRIDE, b, w, int(rel_in), int(rel_out), arr, out, ctypes.byref(rel_flag))
+        recs = [struct.unpack_from('<QQIIQ', out.raw, 32 * i) for i in range(2)]
+        return recs, buf.raw[:new_sz], bool(rel_flag.value)
+
+    # 1. Boot-arg kill-switch token matching
+    for cmd, exp in (
+        (b'', 0),
+        (b'log=1 gpu-dcvs-min=8', 0),
+        (b'payload-disk-outside=1', 0),
+        (b'xpayload-disk-outside=0', 0),
+        (b'payload-disk-outside=01', 0),
+        (b'payload-disk-outside=0', 1),
+        (b'log=1 payload-disk-outside=0 autoreset=360', 1),
+        (b'\tpayload-disk-outside=0\t', 1),
+    ):
+        assert lib.boot_arg_disabled(cmd, b'payload-disk-outside=0') == exp, (cmd, exp)
+
+    # 2. sheng R1+R2 layout: "Kernel" 0xA8000000..0xB8000000 split by 75 MiB RESERVED payload disk merges into ONE 256 MiB run!
+    sheng_r1 = [
+        (FREE, 0xA8000000, 0x02000000),      # R1 free before initrd
+        (RESERVED, 0xAA000000, 0x04B00000),  # 75 MiB payload disk (Inputs[0])
+        (FREE, 0xAEB00000, 0x09500000),      # R1 free after initrd
+        (RESERVED, 0xB8000000, 0x02B00000),  # GOP splash
+        (FREE, 0xBAB00000, 0x12200000),      # DXE Heap + gap
+        (FREE, 0x880000000, 0x180000000),    # High 6 GiB bank
+    ]
+    sheng_inps = [(0xAA000000, 0x04B00000, LOCATED | VERIFIED), (0xB0000000, 0x01400000, LOCATED | VERIFIED)]
+    recs_on, copy_on, rel_on = describe_out(sheng_r1, 0x880004000, 0x180000000, True, True, sheng_inps)
+    assert rel_on and recs_on[0] == (0xAA000000, 0x04B00000, RESERVED, LOCATED | VERIFIED | OUTSIDE_USABLE, 0x04B00000), recs_on[0]
+    assert not (recs_on[1][3] & OUTSIDE_USABLE), 'INITRD must NEVER be released outside the window'
+    assert run_outside(copy_on, 0x880004000, 0x180000000) == [(0xA8000000, 0x10000000), (0xBAB00000, 0x12200000)]
+
+    # 3. Kill-switch off (release_outside=False): payload disk stays excluded from outside runs
+    recs_off, copy_off, rel_off = describe_out(sheng_r1, 0x880004000, 0x180000000, True, False, sheng_inps)
+    assert not rel_off and not (recs_off[0][3] & OUTSIDE_USABLE) and recs_off[0][4] == 0
+    assert run_outside(copy_off, 0x880004000, 0x180000000) == [(0xA8000000, 0x02000000), (0xAEB00000, 0x09500000), (0xBAB00000, 0x12200000)]
+
+    # 4. Unverified or non-releasable (RT_DATA, ACPI_NVS, MMIO) or capacity-full -> refused cleanly
+    recs_unv, copy_unv, rel_unv = describe_out(sheng_r1, 0x880004000, 0x180000000, True, True, [(0xAA000000, 0x04B00000, LOCATED), (0, 0, 0)])
+    assert not rel_unv and len(copy_unv) == len(pack(sheng_r1))
+    for bad_kind in (RT_CODE, RT_DATA, ACPI_RECLAIM, ACPI_NVS, MMIO, BS_CODE):
+        _, copy_bad, rel_bad = describe_out([(bad_kind, 0xAA000000, 0x04B00000)], 0x880004000, 0x180000000, True, True, [(0xAA000000, 0x04B00000, LOCATED | VERIFIED), (0, 0, 0)])
+        assert not rel_bad and len(copy_bad) == STRIDE, bad_kind
+    _, copy_full, rel_full = describe_out(sheng_r1, 0x880004000, 0x180000000, True, True, sheng_inps, extra_slots=0)
+    assert not rel_full and len(copy_full) == len(pack(sheng_r1))
+
+    # 5. Window-straddling payload disk: clips cleanly without altering DescribeWindow exclusions
+    straddle = [(RESERVED, 0x87E000000, 0x04000000)]  # [0x87E000000..0x882000000), window starts at 0x880000000
+    recs_st, copy_st, rel_st = describe_out(straddle, 0x880000000, 0x10000000, True, True, [(0x87E000000, 0x04000000, LOCATED | VERIFIED), (0, 0, 0)])
+    assert rel_st and recs_st[0][3] == (LOCATED | VERIFIED | USABLE_BIT | OUTSIDE_USABLE) and recs_st[0][4] == 0x04000000
+    assert run_outside(copy_st, 0x880000000, 0x10000000) == [(0x87E000000, 0x02000000)]
+    assert table_of(copy_st, 0x880000000, 0x10000000) == [(0x882000000, 0x0E000000)]
+
     print(f'PASS: entry argument HOB, device tree initrd range ({len(refused_trees)} refusals, truncated and damaged trees), '
           f'range types, input records and release into the table, 1200 random maps against the model ({released} releases)')

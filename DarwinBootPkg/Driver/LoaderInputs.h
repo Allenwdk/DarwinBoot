@@ -32,8 +32,9 @@
 // State bits of a record.
 #define DARWIN_INPUT_LOCATED   1  // the range is known
 #define DARWIN_INPUT_VERIFIED  2  // the range is the input: the boot volume's block device reads from it, or the caller owns it
-#define DARWIN_INPUT_INSIDE    4  // the whole range lies inside the window
-#define DARWIN_INPUT_USABLE    8  // its whole pages inside the window are usable memory of XNU
+#define DARWIN_INPUT_INSIDE          4   // the whole range lies inside the window
+#define DARWIN_INPUT_USABLE          8   // its whole pages inside the window are usable memory of XNU
+#define DARWIN_INPUT_OUTSIDE_USABLE  16  // its whole pages outside the window are offered via darwinboot-memory-outside
 
 // The type of a range that no descriptor, or more than one memory type, describes.
 #define DARWIN_INPUT_TYPE_NONE  0xFFFFFFFFU
@@ -232,11 +233,11 @@ DarwinInputTypeReleasable (UINT32 Type)
 }
 
 // Adds to the loader's copy of the memory map, which holds Capacity bytes, a descriptor that describes the
-// page range [Start, End) as loader data. The firmware's own descriptor of the range stays; the window code
-// reads usable memory from any descriptor that covers an address. FALSE when the copy has no room.
+// page range [Start, End) as Type. The firmware's own descriptor of the range stays; the window and outside
+// helpers read usable/free memory from any descriptor that covers an address. FALSE when the copy has no room.
 STATIC
 BOOLEAN
-DarwinMapAddUsable (VOID *Map, UINTN *MapSize, UINTN Capacity, UINTN Stride, UINT64 Start, UINT64 End)
+DarwinMapAddType (VOID *Map, UINTN *MapSize, UINTN Capacity, UINTN Stride, UINT32 Type, UINT64 Start, UINT64 End)
 {
   EFI_MEMORY_DESCRIPTOR  *Descriptor;
 
@@ -244,11 +245,44 @@ DarwinMapAddUsable (VOID *Map, UINTN *MapSize, UINTN Capacity, UINTN Stride, UIN
       (Start >= End) || ((Start | End) & (EFI_PAGE_SIZE - 1))) { return FALSE; }
   Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + *MapSize);
   ZeroMem (Descriptor, Stride);
-  Descriptor->Type = EfiLoaderData;
+  Descriptor->Type = Type;
   Descriptor->PhysicalStart = Start;
   Descriptor->NumberOfPages = (End - Start) / EFI_PAGE_SIZE;
   *MapSize += Stride;
   return TRUE;
+}
+
+STATIC
+BOOLEAN
+DarwinMapAddUsable (VOID *Map, UINTN *MapSize, UINTN Capacity, UINTN Stride, UINT64 Start, UINT64 End)
+{
+  return DarwinMapAddType (Map, MapSize, Capacity, Stride, EfiLoaderData, Start, End);
+}
+
+// TRUE when Token appears as a whitespace-delimited argument in CommandLine (e.g. "payload-disk-outside=0").
+STATIC
+BOOLEAN
+DarwinBootArgDisabled (CONST CHAR8 *CommandLine, CONST CHAR8 *Token)
+{
+  UINTN  TokenLen;
+  UINTN  Pos;
+  UINTN  Match;
+
+  if ((CommandLine == NULL) || (Token == NULL) || (Token[0] == 0)) { return FALSE; }
+  TokenLen = 0;
+  while (Token[TokenLen] != 0) { TokenLen++; }
+  Pos = 0;
+  while (CommandLine[Pos] != 0) {
+    while ((CommandLine[Pos] == ' ') || (CommandLine[Pos] == '	')) { Pos++; }
+    if (CommandLine[Pos] == 0) { break; }
+    Match = 0;
+    while ((Match < TokenLen) && (CommandLine[Pos + Match] == Token[Match])) { Match++; }
+    if ((Match == TokenLen) && ((CommandLine[Pos + Match] == 0) || (CommandLine[Pos + Match] == ' ') || (CommandLine[Pos + Match] == '	'))) {
+      return TRUE;
+    }
+    while ((CommandLine[Pos] != 0) && (CommandLine[Pos] != ' ') && (CommandLine[Pos] != '	')) { Pos++; }
+  }
+  return FALSE;
 }
 
 // Completes the records from a memory map as the firmware returned it: the type of each located input and
@@ -300,6 +334,89 @@ DarwinDescribeInputs (
     Inputs[Index].Usable = Last - First;
     Inputs[Index].State |= DARWIN_INPUT_USABLE;
   }
+}
+
+// Offers the verified payload RAM disk's whole pages outside the window [Base, Base + Size) to DarwinOutsideRanges
+// by appending EfiConventionalMemory descriptors to the loader's copy of the memory map. Must run after
+// DarwinDescribeInputs (so Inputs[DARWIN_INPUT_PAYLOAD_DISK].Type reflects the unmodified firmware map) and before
+// DarwinOutsideRanges / DarwinWriteInputs.
+//
+// Safety: only DARWIN_INPUT_PAYLOAD_DISK (verified against BlockIo before ExitBootServices and never read by XNU)
+// is eligible -- never DARWIN_INPUT_INITRD (BootServicesData pool). Every appended range is strictly outside
+// [Base, Base + Size), so DescribeWindow is unaffected; XNU still probes each adopted page via ml_memory_probe().
+STATIC
+BOOLEAN
+DarwinReleaseOutsidePayload (
+  VOID                 *Map,
+  UINTN                *MapSize,
+  UINTN                Capacity,
+  UINTN                Stride,
+  UINT64               Base,
+  UINT64               Size,
+  DARWIN_LOADER_INPUT  *Inputs
+  )
+{
+  DARWIN_LOADER_INPUT  *Input;
+  UINT64               First;
+  UINT64               Last;
+  UINT64               Limit;
+  UINT64               PieceBase[2];
+  UINT64               PieceEnd[2];
+  UINTN                PieceCount;
+  UINTN                Index;
+  UINT64               AddedBytes;
+
+  Input = &Inputs[DARWIN_INPUT_PAYLOAD_DISK];
+  if (((Input->State & (DARWIN_INPUT_LOCATED | DARWIN_INPUT_VERIFIED)) != (DARWIN_INPUT_LOCATED | DARWIN_INPUT_VERIFIED)) ||
+      (Input->Size == 0) || (Input->Size > MAX_UINT64 - Input->Base) ||
+      !DarwinInputTypeReleasable (Input->Type) || (Input->Base > MAX_UINT64 - (EFI_PAGE_SIZE - 1))) {
+    return FALSE;
+  }
+  First = (Input->Base + EFI_PAGE_SIZE - 1) & ~(UINT64)(EFI_PAGE_SIZE - 1);
+  Last = (Input->Base + Input->Size) & ~(UINT64)(EFI_PAGE_SIZE - 1);
+  if (First >= Last) { return FALSE; }
+  Limit = (Size <= MAX_UINT64 - Base) ? (Base + Size) : MAX_UINT64;
+
+  PieceCount = 0;
+  // Piece below the window: [First, min(Last, align_down(Base, 4K))).
+  {
+    UINT64  BelowEnd = (Last < Base) ? Last : (Base & ~(UINT64)(EFI_PAGE_SIZE - 1));
+    if (First < BelowEnd) {
+      PieceBase[PieceCount] = First;
+      PieceEnd[PieceCount] = BelowEnd;
+      PieceCount++;
+    }
+  }
+  // Piece above the window: [max(First, align_up(Limit, 4K)), Last).
+  if (Limit <= MAX_UINT64 - (EFI_PAGE_SIZE - 1)) {
+    UINT64  AboveBase = (Limit + EFI_PAGE_SIZE - 1) & ~(UINT64)(EFI_PAGE_SIZE - 1);
+    if (First > AboveBase) { AboveBase = First; }
+    if (AboveBase < Last) {
+      PieceBase[PieceCount] = AboveBase;
+      PieceEnd[PieceCount] = Last;
+      PieceCount++;
+    }
+  }
+  if (PieceCount == 0) { return FALSE; }
+
+  // Atomic capacity check before mutating Map when synthetic EfiConventionalMemory descriptors are required.
+  if (Input->Type != EfiConventionalMemory) {
+    if ((Stride < sizeof (EFI_MEMORY_DESCRIPTOR)) || (*MapSize > Capacity) || ((Capacity - *MapSize) / Stride < PieceCount)) {
+      return FALSE;
+    }
+    for (Index = 0; Index < PieceCount; Index++) {
+      if (!DarwinMapAddType (Map, MapSize, Capacity, Stride, EfiConventionalMemory, PieceBase[Index], PieceEnd[Index])) {
+        return FALSE;
+      }
+    }
+  }
+  AddedBytes = 0;
+  for (Index = 0; Index < PieceCount; Index++) {
+    AddedBytes += PieceEnd[Index] - PieceBase[Index];
+  }
+  Input->Usable += AddedBytes;
+  Input->State |= DARWIN_INPUT_OUTSIDE_USABLE;
+  return TRUE;
 }
 
 // Writes the records into the device tree property, which is not necessarily aligned.
