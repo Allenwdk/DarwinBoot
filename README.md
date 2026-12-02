@@ -58,10 +58,10 @@ sensor firmware bundle. DarwinBoot checks the `UKESSC01` header, copies the
 bundle into the reserved kernel window, and writes its physical address and
 size into `/chosen/memory-map/SscAssets`.
 
+## Uke extensions
 
-The Uke working-tree loading diagnostics now continue immediately after drawing the CRC and memory-range page. The former fixed 15-second photo hold was removed; loading, range and integrity checks remain enabled. Rebuild the firmware and boot image when using this change.
-
-The 2026-11-11 Uke candidate merges the upstream outside-window free-memory table
-through 5243c68, preserving split kernel input, signed root-policy loading, arm64e
-fileset parsing and existing Uke diagnostics. Only conventional memory from the
-final firmware map, outside the owned kernel window, is offered to pool consumers.
+The `uke` integration supports split kernel inputs, `arm64e` `MH_FILESET`
+loading, signed `RootPolicies` (`kernel.macho.vroot`) and `SscAssets`
+(`kernel.macho.sscassets`) sidecars, and exports conventional firmware memory
+outside the owned kernel window for external DRAM pool consumers. Loading
+diagnostics continue immediately after drawing the CRC and memory-range page.
