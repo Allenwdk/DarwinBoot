@@ -9,6 +9,7 @@ import tempfile
 driver = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver'
 source = (driver / 'DarwinBoot.c').read_text()
 parser = source[source.index('STATIC\nBOOLEAN\nAdtNode ('):source.index('STATIC\nBOOLEAN\nValidTrustCaches')]
+diagnostic = source[source.index('STATIC UINTN mAdtFailLine;'):source.index('STATIC UINT64 U64')]
 preamble = '''
 #include <stdint.h>
 #include <stddef.h>
@@ -32,11 +33,13 @@ static UINT32 U32(const void *p) { UINT32 v; memcpy(&v, p, 4); return v; }
 static UINT64 U64(const void *p) { UINT64 v; memcpy(&v, p, 8); return v; }
 '''
 entry = '''
-int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs) {
+int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs, UINTN *ssc) {
   UINTN at = 0, ramdisk = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
   BOOLEAN packed = FALSE;
-  *window = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN;
-  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, window, &packed, excluded, capacity, inputs) && at == size;
+  *window = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN; *ssc = MAX_UINTN;
+  mAdtFailLine = 0;
+  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, ssc, window, &packed, excluded, capacity, inputs) &&
+         at == size && mAdtFailLine == 0;
 }
 '''
 
@@ -51,17 +54,19 @@ def node(name, properties=(), children=()):
 
 with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     work = Path(temporary)
-    (work / 'parser.c').write_text(preamble + parser + entry)
-    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all', '-shared', '-fPIC',
+    (work / 'parser.c').write_text(preamble + diagnostic + parser + entry)
+    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fsanitize-trap=undefined', '-shared', '-fPIC',
                     '-I', str(driver), str(work / 'parser.c'), '-o', str(work / 'parser.dylib')], check=True)
     lib = ctypes.CDLL(str(work / 'parser.dylib'))
     lib.parse.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
-                          ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                          ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
+                          ctypes.POINTER(ctypes.c_size_t)]
 
     def parse_all(tree):
-        window, excluded, capacity, inputs = ctypes.c_uint64(), ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_size_t()
-        ok = lib.parse(tree, len(tree), ctypes.byref(window), ctypes.byref(excluded), ctypes.byref(capacity), ctypes.byref(inputs))
-        return bool(ok), window.value, excluded.value, capacity.value, inputs.value
+        window, excluded, capacity, inputs, ssc = ctypes.c_uint64(), *(ctypes.c_size_t() for _ in range(4))
+        ok = lib.parse(tree, len(tree), ctypes.byref(window), ctypes.byref(excluded), ctypes.byref(capacity),
+                       ctypes.byref(inputs), ctypes.byref(ssc))
+        return bool(ok), window.value, excluded.value, capacity.value, inputs.value, ssc.value
 
     def parse(tree):
         return parse_all(tree)[:4]
@@ -102,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     record = ('darwinboot-loader-inputs', bytes(64))
     assert parse_all(chosen(size))[4] == none
     for tree in (chosen(record), chosen(size, table, record), chosen(record, size, table)):
-        ok, _, _, _, offset = parse_all(tree)
+        ok, _, _, _, offset, _ = parse_all(tree)
         assert ok and tree[offset - 36:offset - 36 + 25] == b'darwinboot-loader-inputs\0'
         assert struct.unpack_from('<I', tree, offset - 4)[0] == 64 and offset + 64 <= len(tree)
     assert parse_all(chosen(size, table, record))[:4] == parse(chosen(size, table)), 'the record changes no other result'
@@ -115,5 +120,18 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     assert not parse_all(chosen(size, record, record))[0], 'duplicate record'
     assert not parse_all(node('device-tree', [record], [node('chosen', [size])]))[0], 'record in the root node'
     assert not parse_all(node('device-tree', children=[node('chosen', [size], [node('memory-map', [record])])]))[0], 'record in memory-map'
-    print(f'PASS: window size, excluded-range table and loader input record of /chosen, '
-          f'{len(refused) + 4 + len(refused_records) + 3} refusal cases')
+    ssc = ('SscAssets', bytes(16))
+
+    def memory_map(*properties):
+        return node('device-tree', children=[node('chosen', [size], [node('memory-map', properties)])])
+
+    assert parse_all(chosen(size))[-1] == none
+    mapped = memory_map(('RootPolicies', bytes(16)), ssc)
+    ok, _, _, _, _, offset = parse_all(mapped)
+    assert ok and mapped[offset-36:offset-26] == b'SscAssets\0'
+    assert mapped[offset:offset+16] == bytes(16)
+    for tree in (chosen(size, ssc), memory_map(ssc, ssc), memory_map(('SscAssets', bytes(8))),
+                 memory_map(('SscAssets', bytes(15) + b'\x01'))):
+        assert not parse_all(tree)[0]
+    print(f'PASS: window size, excluded-range table, loader input record and SSC sidecar of /chosen, '
+          f'{len(refused) + 4 + len(refused_records) + 3 + 4} refusal cases')

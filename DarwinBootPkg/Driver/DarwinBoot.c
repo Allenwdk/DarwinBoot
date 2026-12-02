@@ -54,6 +54,7 @@ typedef struct {
   UINT64  TrustCache;
   UINT64  Addon;
   UINT64  Policy;
+  UINT64  SscAssets;
   UINT64  Used;
 } LAYOUT;
 
@@ -306,7 +307,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
 
 STATIC
 BOOLEAN
-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
+AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINTN *SscAssetsOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
 {
   UINT32 Properties;
   UINT32 Children;
@@ -317,6 +318,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   UINTN  TrustCandidate;
   UINTN  AddonCandidate;
   UINTN  PolicyCandidate;
+  UINTN  SscAssetsCandidate;
   UINTN  MemoryCandidate;
   UINTN  ExcludedCandidate;
   UINTN  ExcludedLength;
@@ -330,6 +332,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   TrustCandidate = MAX_UINTN;
   AddonCandidate = MAX_UINTN;
   PolicyCandidate = MAX_UINTN;
+  SscAssetsCandidate = MAX_UINTN;
   MemoryCandidate = MAX_UINTN;
   ExcludedCandidate = MAX_UINTN;
   ExcludedLength = 0;
@@ -370,6 +373,11 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
     if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "RootPolicies") == 0) {
       if ((PolicyCandidate != MAX_UINTN) || (Length != 16)) { return AdtFail (__LINE__); }
       PolicyCandidate = *Offset;
+    }
+    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "SscAssets") == 0) {
+      if ((SscAssetsCandidate != MAX_UINTN) || (Length != 16) ||
+          !IsZeroBuffer (Data + *Offset, Length)) { return AdtFail (__LINE__); }
+      SscAssetsCandidate = *Offset;
     }
     if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-size") == 0) {
       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return AdtFail (__LINE__); }
@@ -412,6 +420,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
     if ((Path != 2) || (*PolicyOffset != MAX_UINTN)) { return AdtFail (__LINE__); }
     *PolicyOffset = PolicyCandidate;
   }
+  if (SscAssetsCandidate != MAX_UINTN) {
+    if ((Path != 2) || (*SscAssetsOffset != MAX_UINTN)) { return AdtFail (__LINE__); }
+    *SscAssetsOffset = SscAssetsCandidate;
+  }
   if (MemoryCandidate != MAX_UINTN) {
     if ((Path != 1) || (*WindowSize != 0)) { return AdtFail (__LINE__); }
     *WindowSize = U64 (Data + MemoryCandidate);
@@ -428,7 +440,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   }
   if (Children > (Size - *Offset) / 8) { return AdtFail (__LINE__); }
   for (Index = 0; Index < Children; Index++) {
-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return AdtFail (__LINE__); }
+    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, SscAssetsOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return AdtFail (__LINE__); }
   }
   return TRUE;
 }
@@ -684,7 +696,7 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
   return Status;
 }
 
-// The image behind the kernel: boot arguments, device tree, RAM disk, trust caches, GPU addon, root policies.
+// The image behind the kernel: boot arguments, device tree, RAM disk, trust caches, GPU addon, root policies and SSC assets.
 // Every boundary is aligned to at most 16 KiB, so the bytes used are the same at every address that has the
 // kernel's offset inside a 2 MiB block.
 STATIC
@@ -697,6 +709,7 @@ PlaceImage (
   UINTN         TrustCacheSize,
   UINTN         AddonSize,
   UINTN         PolicySize,
+  UINTN         SscAssetsSize,
   LAYOUT        *Layout
   )
 {
@@ -706,7 +719,8 @@ PlaceImage (
   Layout->TrustCache = Layout->Ramdisk + RamdiskBytes;
   Layout->Addon = ALIGN_VALUE (Layout->TrustCache + TrustCacheSize, SIZE_16KB);
   Layout->Policy = ALIGN_VALUE (Layout->Addon + AddonSize, SIZE_16KB);
-  Layout->Used = ALIGN_VALUE (Layout->Policy + PolicySize, SIZE_16KB) - Address;
+  Layout->SscAssets = ALIGN_VALUE (Layout->Policy + PolicySize, SIZE_16KB);
+  Layout->Used = ALIGN_VALUE (Layout->SscAssets + SscAssetsSize, SIZE_16KB) - Address;
 }
 
 // The table for free memory outside the window (MemoryWindow.h DarwinOutsideRanges): the property
@@ -862,6 +876,9 @@ Boot (
   UINTN                           PolicySize;
   UINTN                           PolicyOffset;
   UINT64                          PolicyAddress;
+  VOID                            *SscAssets;
+  UINTN                           SscAssetsSize;
+  UINTN                           SscAssetsOffset;
   DARWIN_BOOT_ARGS                *Args;
   EFI_MEMORY_DESCRIPTOR           *Map;
   UINTN                           Capacity;
@@ -918,6 +935,8 @@ Boot (
   AddonSize = 0;
   Policies = NULL;
   PolicySize = 0;
+  SscAssets = NULL;
+  SscAssetsSize = 0;
   TreePath = NULL;
   Map = NULL;
   Address = 0;
@@ -944,6 +963,10 @@ Boot (
   CopyMem (TreePath, Request->KernelPath, Length);
   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".vroot");
   Status = ReadFile (Root, TreePath, SIZE_128MB, &Policies, &PolicySize);
+  if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+  CopyMem (TreePath, Request->KernelPath, Length);
+  StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".sscassets");
+  Status = ReadFile (Root, TreePath, SIZE_64MB, &SscAssets, &SscAssetsSize);
   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
   /*
    * The kernel may be split into .0/.1 parts: this board's loader reads back stale bytes past ~90 MiB
@@ -993,6 +1016,7 @@ Boot (
   TrustCacheOffset = MAX_UINTN;
   AddonOffset = MAX_UINTN;
   PolicyOffset = MAX_UINTN;
+  SscAssetsOffset = MAX_UINTN;
   WindowSize = 0;
   KeepPacked = FALSE;
   ExcludedOffset = MAX_UINTN;
@@ -1001,7 +1025,7 @@ Boot (
   OutsideOffset = MAX_UINTN;
   OutsideCapacity = 0;
   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) {
+  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &SscAssetsOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) {
     UnicodeSPrint (Line, sizeof (Line), L"ADT l=%u off=%lx sz=%lx w=%x,%x,%x,%x",
                    (UINT32)mAdtFailLine, (UINT64)Offset, (UINT64)TreeSize,
                    U32 (Tree), U32 ((UINT8 *)Tree + 4), U32 ((UINT8 *)Tree + 8), U32 ((UINT8 *)Tree + 12));
@@ -1080,6 +1104,18 @@ Boot (
     UnicodeSPrint (Line, sizeof (Line), L"POL MISS off=%lx", (UINT64)PolicyOffset);
     DiagHang (Line);
   }
+  if (SscAssets != NULL) {
+    if ((SscAssetsOffset == MAX_UINTN) || (SscAssetsSize <= SIZE_4KB) ||
+        (CompareMem (SscAssets, "UKESSC01", 8) != 0) ||
+        (U32 ((UINT8 *)SscAssets + 8) == 0) || (U32 ((UINT8 *)SscAssets + 8) > 256) ||
+        (U32 ((UINT8 *)SscAssets + 12) != SscAssetsSize)) {
+      Status = EFI_COMPROMISED_DATA;
+      goto Fail;
+    }
+  } else if (SscAssetsOffset != MAX_UINTN) {
+    Status = EFI_NOT_FOUND;
+    goto Fail;
+  }
   Status = ReadBootVideo (Video);
   if (EFI_ERROR (Status)) { goto Fail; }
   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
@@ -1087,13 +1123,13 @@ Boot (
     Status = AllocateWindow (&Kernel, WindowSize, UseHighWindow (CommandLine), &Address);
     Allocated = WindowSize;
   } else {
-    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, SscAssetsSize, &Layout);
     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
     Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
     Allocated = HeadSize;
   }
   if (EFI_ERROR (Status)) { goto Fail; }
-  PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+  PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, SscAssetsSize, &Layout);
   ArgsAddress = Layout.Args;
   TreeAddress = Layout.Tree;
   RamdiskAddress = Layout.Ramdisk;
@@ -1147,6 +1183,12 @@ Boot (
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset), PolicyAddress);
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
     FreePool (Policies); Policies = NULL;
+  }
+  if (SscAssets != NULL) {
+    CopyMem ((VOID *)(UINTN)Layout.SscAssets, SscAssets, SscAssetsSize);
+    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + SscAssetsOffset), Layout.SscAssets);
+    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + SscAssetsOffset + 8), SscAssetsSize);
+    FreePool (SscAssets); SscAssets = NULL;
   }
   /*
    * Bring-up sampler: does the kernel read buffer and the copied window hold the collection's bytes at known
@@ -1399,6 +1441,7 @@ Fail:
   if (TrustCaches != NULL) { FreePool (TrustCaches); }
   if (Addon != NULL) { FreePool (Addon); }
   if (Policies != NULL) { FreePool (Policies); }
+  if (SscAssets != NULL) { FreePool (SscAssets); }
   if (TreePath != NULL) { FreePool (TreePath); }
   if (Map != NULL) { FreePool (Map); }
   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }

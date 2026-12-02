@@ -53,6 +53,11 @@ policies. The loader checks its envelope and supplies its physical range as
 anchor compiled into the source storage runtime. This handoff is independent
 of the Data RAM disk, GPU addon and Apple trust cache. The Uke 24A446 boot path has exercised this handoff on hardware.
 
+The optional `kernel.macho.sscassets` sidecar contains a board-pinned Qualcomm
+sensor firmware bundle. DarwinBoot checks the `UKESSC01` header, copies the
+bundle into the reserved kernel window, and writes its physical address and
+size into `/chosen/memory-map/SscAssets`.
+
 
 The Uke working-tree loading diagnostics now continue immediately after drawing the CRC and memory-range page. The former fixed 15-second photo hold was removed; loading, range and integrity checks remain enabled. Rebuild the firmware and boot image when using this change.
 
