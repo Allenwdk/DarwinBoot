@@ -19,6 +19,7 @@
 
 [Packages]
   MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
   UniXNUPkg/UniXNUPkg.dec
 
 [LibraryClasses]
@@ -41,3 +42,4 @@
 [Guids]
   gEfiFileInfoGuid
   gEfiHobListGuid ## SOMETIMES_CONSUMES ## SystemTable
+  gUkeMemStatusGuid
