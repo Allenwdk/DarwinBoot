@@ -21,6 +21,18 @@
 // table and translation tables take about 1/320 of the span plus a few megabytes; XNU checks the same rule.
 #define DARWIN_WINDOW_RESERVE(Size)  ((((Size) / 64) > 0x2000000ULL) ? ((Size) / 64) : 0x2000000ULL)
 
+// Highest linked-address-compatible start of a contiguous window in this free run.
+STATIC
+UINT64
+DarwinHighWindowStart (UINT64 Start, UINT64 End, UINT64 Size, UINT64 Block, UINT64 Offset)
+{
+  UINT64 Candidate;
+
+  if ((End < Start) || (Size > End - Start) || (End - Size < Offset)) { return 0; }
+  Candidate = ((End - Size - Offset) & ~(Block - 1)) + Offset;
+  return (Candidate >= Start) ? Candidate : 0;
+}
+
 // Types the operating system owns after ExitBootServices without any firmware device having used them for DMA.
 STATIC
 BOOLEAN
